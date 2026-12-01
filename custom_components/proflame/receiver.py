@@ -1,15 +1,8 @@
 """Where the frames a radio hears come from.
 
-Home Assistant's ``radio_frequency`` platform has transmitters only, so what a
-radio *receives* reaches us through a side channel private to the integration
-that owns the radio. Each such channel is one :class:`FrameSource`
-implementation, and a source is named by the config entry that owns the radio:
-``"<domain>:<config entry id>"``, which is what the config entry stores. The
-domain says which implementation applies, the entry id which radio.
-
-Every private contract with another integration's internals lives in this
-module, so that there is one place to retire when an upstream receiver
-platform exists:
+Frame sources provide signed microsecond durations to the handset decoder.
+BroadSniff uses the Home Assistant RF receiver platform for temporary capture.
+Legacy receiver integrations use their own receive channels:
 
 - ``hackrf_proxy``: the dispatcher signal :data:`SIGNAL_RX_FRAME`, formatted
   with the config entry id, on which hass-hackrf-proxy re-broadcasts the
@@ -31,9 +24,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from homeassistant.components import radio_frequency
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+from .protocol import CE_FREQUENCY, FCC_FREQUENCY
 
 if TYPE_CHECKING:
     from aioesphomeapi import InfraredRFReceiveEvent
@@ -56,6 +55,7 @@ class FrameSource(ABC):
 
     #: The config entry domain whose radios this implementation listens through.
     domain: ClassVar[str]
+    setup_only: ClassVar[bool] = False
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Bind to the config entry that owns the radio."""
@@ -217,6 +217,91 @@ class EsphomeSource(FrameSource):
         return unsubscribe
 
 
+class BroadSniffSource(FrameSource):
+    """Receive a short capture from BroadSniff during handset learning."""
+
+    domain = "broadsniff"
+    setup_only = True
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        receiver: er.RegistryEntry,
+        frequency: int,
+    ) -> None:
+        super().__init__(hass, entry)
+        self.receiver = receiver
+        self.frequency = frequency
+
+    @property
+    def id(self) -> str:
+        return f"{self.domain}:{self.receiver.id}"
+
+    @property
+    def name(self) -> str:
+        state = self.hass.states.get(self.receiver.entity_id)
+        name = state.name if state is not None else self.receiver.entity_id
+        return f"{name} (BroadSniff, setup only)"
+
+    async def async_available(self) -> bool:
+        state = self.hass.states.get(self.receiver.entity_id)
+        return state is not None and state.state != STATE_UNAVAILABLE
+
+    @callback
+    def async_subscribe(self, handler: FrameHandler) -> CALLBACK_TYPE:
+        @callback
+        def on_signal(signal: radio_frequency.RadioFrequencyReceivedSignal) -> None:
+            if signal.frequency is not None and abs(signal.frequency - self.frequency) > 100_000:
+                return
+
+            # A Proflame burst contains repeats separated by roughly 4–5 ms.
+            # The final long duration can be an artifact of the capture buffer.
+            timings = signal.timings
+            if timings and abs(timings[-1]) >= 3000:
+                timings = timings[:-1]
+            start = 0
+            for index, duration in enumerate(timings):
+                if duration <= -3000:
+                    if start < index:
+                        handler(timings[start:index])
+                    start = index + 1
+            if start < len(timings):
+                handler(timings[start:])
+
+        return radio_frequency.async_subscribe_receiver(self.hass, self.receiver.id, on_signal)
+
+
+async def async_list_setup_sources(
+    hass: HomeAssistant, frequency: int | None = None
+) -> list[FrameSource]:
+    """List continuous receivers and BroadSniff receivers for this band."""
+    sources = await async_list_sources(hass)
+    if not hasattr(radio_frequency, "async_get_receivers"):
+        return sources
+
+    receivers: dict[str, int] = {}
+    bands = (frequency,) if frequency is not None else (FCC_FREQUENCY, CE_FREQUENCY)
+    for band in bands:
+        try:
+            for entity_id in radio_frequency.async_get_receivers(
+                hass, band, radio_frequency.ModulationType.OOK
+            ):
+                receivers[entity_id] = band
+        except HomeAssistantError:
+            continue
+
+    registry = er.async_get(hass)
+    for entity_id, band in receivers.items():
+        receiver = registry.async_get(entity_id)
+        if receiver is None:
+            continue
+        source = async_get_source(hass, f"broadsniff:{receiver.id}", frequency=band)
+        if source is not None and await source.async_available():
+            sources.append(source)
+    return sources
+
+
 _IMPLEMENTATIONS: dict[str, type[FrameSource]] = {
     HackrfProxySource.domain: HackrfProxySource,
     EsphomeSource.domain: EsphomeSource,
@@ -234,13 +319,29 @@ async def async_list_sources(hass: HomeAssistant) -> list[FrameSource]:
 
 
 @callback
-def async_get_source(hass: HomeAssistant, source_id: str) -> FrameSource | None:
-    """The source a persisted id names, or None if its radio is gone."""
-    domain, _, entry_id = source_id.partition(":")
-    entry = hass.config_entries.async_get_entry(entry_id)
-    if entry is None or entry.domain != domain:
+def async_get_source(
+    hass: HomeAssistant, source_id: str, *, frequency: int | None = None
+) -> FrameSource | None:
+    """Resolve a source, allowing setup-only receivers when a band is given."""
+    domain, _, source_key = source_id.partition(":")
+    if domain == BroadSniffSource.domain and frequency is not None:
+        registry = er.async_get(hass)
+        receiver_id = er.async_resolve_entity_id(registry, source_key)
+        if receiver_id is None:
+            return None
+        receiver = registry.async_get(receiver_id)
+        if receiver is None or receiver.platform != domain or receiver.config_entry_id is None:
+            return None
+        entry = hass.config_entries.async_get_entry(receiver.config_entry_id)
+        if entry is None or entry.domain != domain:
+            return None
+        return BroadSniffSource(hass, entry, receiver, frequency)
+
+    entry = hass.config_entries.async_get_entry(source_key)
+    implementation = _IMPLEMENTATIONS.get(domain)
+    if entry is None or entry.domain != domain or implementation is None:
         return None
-    return _IMPLEMENTATIONS[domain](hass, entry)
+    return implementation(hass, entry)
 
 
 @callback

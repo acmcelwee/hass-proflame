@@ -11,7 +11,7 @@
       },
       "receiver": {
         "title": "Choose a receiver",
-        "description": "Which radio hears the fireplace handset. Setup needs one: the next step learns the handset from a single button press. Afterwards it keeps Home Assistant in step with the handset. Preselected is the radio behind the transmitter, if it can receive; any other listed radio works too.",
+        "description": "Which radio hears the fireplace handset. Setup needs one: the next step learns the handset from a single button press. A continuously listening receiver can also keep Home Assistant in step with the handset after setup. Preselected is the radio behind the transmitter, if it can receive; any other listed radio works too.",
         "data": {
           "receiver": "Receiver"
         }
@@ -34,14 +34,15 @@
     "abort": {
       "no_transmitters": "No radio frequency transmitters are set up. Add one first, such as HackRF Proxy.",
       "no_compatible_transmitters": "No transmitter can reach 315 or 433.92 MHz with OOK.",
-      "no_receivers": "No radio that can receive is set up, and setup learns the handset by listening. Add one first, such as HackRF Proxy or an ESPHome device with a radio frequency receiver.",
+      "no_receivers": "No radio that can receive is set up, and setup learns the handset by listening. Add a compatible BroadSniff, HackRF Proxy, or ESPHome RF receiver for this band.",
       "transmitter_unusable": "That transmitter is no longer in the entity registry.",
       "receiver_unusable": "That receiver is no longer set up.",
       "already_configured": "This handset is already set up.",
       "reconfigure_successful": "The fireplace now uses the new radios."
     },
     "progress": {
-      "listening": "Listening. Press any button on the fireplace handset now — this only reads what the handset transmits and changes nothing about the appliance."
+      "listening": "Listening. Press any button on the fireplace handset now — this only reads what the handset transmits and changes nothing about the appliance.",
+      "listening_broadsniff": "In BroadSniff, set RF frequency to the band you chose and turn on RF capture. Once it is listening, short-press the fireplace handset. BroadSniff is used for setup only."
     }
   },
   "entity": {

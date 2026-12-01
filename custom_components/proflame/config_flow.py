@@ -43,6 +43,7 @@ from .protocol import CE_FREQUENCY, FCC_FREQUENCY, Remote, decode_frame
 from .receiver import (
     FrameSource,
     async_get_source,
+    async_list_setup_sources,
     async_list_sources,
     async_source_for_entry,
 )
@@ -63,7 +64,7 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         """Initialize the flow."""
         self._transmitter: str | None = None
-        self._receiver: str | None = None
+        self._source: FrameSource | None = None
         self._frequency: int = FCC_FREQUENCY
         self._learn_task: asyncio.Task[Remote | None] | None = None
         self._remote: Remote | None = None
@@ -92,7 +93,7 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="no_compatible_transmitters")
         # Setup learns the handset by listening, so a receiver is a must
         # here even though the fireplace can be driven without one.
-        if not await async_list_sources(self.hass):
+        if not await async_list_setup_sources(self.hass):
             return self.async_abort(reason="no_receivers")
 
         return self.async_show_form(
@@ -125,13 +126,20 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         assert self._transmitter is not None
         if user_input is not None:
-            self._receiver = user_input[CONF_RECEIVER]
+            try:
+                self._source = async_get_source(
+                    self.hass, user_input[CONF_RECEIVER], frequency=self._frequency
+                )
+            except HomeAssistantError:
+                return self.async_abort(reason="receiver_unusable")
             return await self.async_step_learn()
 
         entity_entry = er.async_get(self.hass).async_get(self._transmitter)
         if entity_entry is None:
             return self.async_abort(reason="transmitter_unusable")
-        sources = await async_list_sources(self.hass)
+        sources = await async_list_setup_sources(self.hass, self._frequency)
+        if not sources:
+            return self.async_abort(reason="no_receivers")
         own = (
             async_source_for_entry(self.hass, entity_entry.config_entry_id)
             if entity_entry.config_entry_id is not None
@@ -156,8 +164,7 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
         either way. This says it is listening *while* it listens, and moves on
         by itself the moment a frame arrives.
         """
-        assert self._receiver is not None
-        source = async_get_source(self.hass, self._receiver)
+        source = self._source
         if source is None:
             return self.async_abort(reason="receiver_unusable")
 
@@ -167,7 +174,7 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
         if not self._learn_task.done():
             return self.async_show_progress(
                 step_id="learn",
-                progress_action="listening",
+                progress_action="listening_broadsniff" if source.setup_only else "listening",
                 progress_task=self._learn_task,
             )
 
@@ -182,7 +189,7 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Record the handset that was heard."""
         assert self._remote is not None
-        assert self._transmitter is not None and self._receiver is not None
+        assert self._transmitter is not None and self._source is not None
         remote = self._remote
         entity_entry = er.async_get(self.hass).async_get(self._transmitter)
         if entity_entry is None:
@@ -191,19 +198,23 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(f"{remote.serial1:02x}{remote.serial2:02x}")
         self._abort_if_unique_id_configured()
 
-        return self.async_create_entry(
-            title="Fireplace",
-            data={
-                CONF_TRANSMITTER: entity_entry.id,
-                CONF_RECEIVER: self._receiver,
-                CONF_FREQUENCY: self._frequency,
-                CONF_SERIAL1: remote.serial1,
-                CONF_SERIAL2: remote.serial2,
-                CONF_VERSION: remote.version,
-                CONF_KEY1: remote.key1,
-                CONF_KEY2: remote.key2,
-            },
-        )
+        data: dict[str, Any] = {
+            CONF_TRANSMITTER: entity_entry.id,
+            CONF_FREQUENCY: self._frequency,
+            CONF_SERIAL1: remote.serial1,
+            CONF_SERIAL2: remote.serial2,
+            CONF_VERSION: remote.version,
+            CONF_KEY1: remote.key1,
+            CONF_KEY2: remote.key2,
+        }
+        if self._source.setup_only:
+            # BroadSniff only hears the handset while explicitly armed.
+            # Do not periodically repeat a state that may be stale.
+            return self.async_create_entry(
+                title="Fireplace", data=data, options={CONF_RECONCILE_INTERVAL: 0}
+            )
+        data[CONF_RECEIVER] = self._source.id
+        return self.async_create_entry(title="Fireplace", data=data)
 
     async def async_step_retry(
         self, user_input: dict[str, Any] | None = None
@@ -225,7 +236,10 @@ class ProflameConfigFlow(ConfigFlow, domain=DOMAIN):
             if decoded is not None:
                 found.set_result(decoded.remote)
 
-        unsubscribe = source.async_subscribe(handle_frame)
+        try:
+            unsubscribe = source.async_subscribe(handle_frame)
+        except HomeAssistantError:
+            return None
         try:
             async with asyncio.timeout(LEARN_TIMEOUT):
                 return await found

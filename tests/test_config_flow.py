@@ -4,6 +4,7 @@
 # and the flow manager's generics leave async_configure partially unknown.
 # pyright: reportTypedDictNotRequiredAccess=false, reportUnknownMemberType=false
 
+import asyncio
 from collections.abc import Callable, Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,8 +12,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import voluptuous as vol
 from aioesphomeapi import InfraredRFReceiveEvent, RadioFrequencyCapability, RadioFrequencyInfo
+from homeassistant.components import radio_frequency
 from homeassistant.config_entries import SOURCE_RECONFIGURE, SOURCE_USER, ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -26,6 +28,7 @@ from custom_components.proflame.const import (
     CONF_KEY1,
     CONF_KEY2,
     CONF_RECEIVER,
+    CONF_RECONCILE_INTERVAL,
     CONF_SERIAL1,
     CONF_SERIAL2,
     CONF_TRANSMITTER,
@@ -266,6 +269,85 @@ async def test_no_receiver_at_all_aborts_setup(hass: HomeAssistant) -> None:
         result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "no_receivers"
+
+
+@pytest.mark.skipif(
+    not hasattr(radio_frequency, "async_get_receivers"),
+    reason="Native RF receivers require Home Assistant 2026.11",
+)
+async def test_broadsniff_learns_from_a_burst_without_storing_a_receiver(
+    hass: HomeAssistant,
+) -> None:
+    """Pair through a native RF receiver and stop listening once set up."""
+
+    class Receiver(radio_frequency.RadioFrequencyReceiverEntity):
+        @property
+        def supported_frequency_ranges(self) -> list[tuple[int, int]]:
+            return [(305_000_000, 335_000_000)]
+
+        @callback
+        def hear(self, timings: list[int], frequency: int) -> None:
+            self._handle_received_signal(
+                radio_frequency.RadioFrequencyReceivedSignal(timings=timings, frequency=frequency)
+            )
+
+    with patch.object(radio_frequency.websocket_api, "async_setup"):
+        assert await radio_frequency.async_setup(hass, {})
+    hass.config.components.add("radio_frequency")
+    registry = er.async_get(hass)
+    broadlink = MockConfigEntry(domain="broadlink")
+    broadsniff = MockConfigEntry(domain="broadsniff")
+    broadlink.add_to_hass(hass)
+    broadsniff.add_to_hass(hass)
+    transmitter = registry.async_get_or_create(
+        "radio_frequency", "broadlink", "test-tx", config_entry=broadlink
+    )
+    component = hass.data[radio_frequency.DATA_COMPONENT]
+    platform = component._async_init_entity_platform(broadsniff.entry_id, "broadsniff", None)
+    platform.config_entry = broadsniff
+    device = Receiver()
+    device._attr_unique_id = "test-rx"
+    device._attr_name = "BroadSniff Test Receiver"
+    await platform.async_add_entities([device])
+    receiver = registry.async_get(device.entity_id)
+    assert receiver is not None
+
+    with patch(
+        "custom_components.proflame.config_flow.async_get_transmitters",
+        return_value=[transmitter.entity_id],
+    ):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        assert result["step_id"] == "user"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_FREQUENCY: str(FCC_FREQUENCY), CONF_TRANSMITTER: transmitter.entity_id},
+        )
+        assert result["step_id"] == "receiver"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_RECEIVER: f"broadsniff:{receiver.id}"}
+        )
+        assert result["type"] is FlowResultType.SHOW_PROGRESS
+        assert result["progress_action"] == "listening_broadsniff"
+
+        frame = FRAME if FRAME[-1] > 0 else FRAME[:-1]
+        burst = [*frame[2:], -5055, *frame, -5055, *frame, -45680]
+        await asyncio.sleep(0)
+        device.hear(burst, 433_920_000)
+        pending = await hass.config_entries.flow.async_configure(result["flow_id"])
+        assert pending["type"] is FlowResultType.SHOW_PROGRESS
+
+        device.hear(burst, 314_970_000)
+        await hass.async_block_till_done()
+        assert hass.config_entries.flow.async_get(result["flow_id"])["step_id"] == "finish"
+        result = await hass.config_entries.flow.async_configure(result["flow_id"])
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+
+    (entry,) = hass.config_entries.async_entries(DOMAIN)
+    assert entry.data[CONF_SERIAL1] == HANDSET.serial1
+    assert entry.data[CONF_KEY1] == HANDSET.key1
+    assert entry.data[CONF_KEY2] == HANDSET.key2
+    assert CONF_RECEIVER not in entry.data
+    assert entry.options[CONF_RECONCILE_INTERVAL] == 0
 
 
 def fireplace(transmitter: er.RegistryEntry, **data: Any) -> MockConfigEntry:
