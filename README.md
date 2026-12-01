@@ -51,6 +51,8 @@ When Proflame starts listening, set **RF frequency** on the BroadSniff device
 to the selected band, turn on **RF capture**, and short-press the handset.
 BroadSniff listens during that capture window. The fireplace is then configured
 for transmit-only operation, with periodic re-sending disabled by default.
+At 315 MHz, the RM4 Pro sends through its Broadlink Remote entity, which
+must be enabled and on.
 
 Afterward:
 

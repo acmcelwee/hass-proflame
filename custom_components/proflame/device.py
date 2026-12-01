@@ -25,7 +25,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .protocol import ProflameCommand, Remote, State, decode_frame
+from .broadlink import async_get_rm4_pro_remote, async_send_rm4_pro
+from .protocol import FCC_FREQUENCY, ProflameCommand, Remote, State, decode_frame
 from .receiver import FrameSource
 
 _LOGGER = logging.getLogger(__name__)
@@ -268,7 +269,12 @@ class ProflameDevice:
         changed = ", ".join(f"{name}={value}" for name, value in sorted(changes.items()))
         _LOGGER.info("commanding %s from %s (changed: %s)", target, origin, changed or "nothing")
         try:
-            await async_send_command(self.hass, self.transmitter, command)
+            if self.frequency == FCC_FREQUENCY and (
+                remote_entity_id := async_get_rm4_pro_remote(self.hass, self.transmitter)
+            ):
+                await async_send_rm4_pro(self.hass, remote_entity_id, command)
+            else:
+                await async_send_command(self.hass, self.transmitter, command)
         except Exception as err:
             # A radio that has been refusing everything for an hour looks
             # exactly like a fireplace nobody has touched, so failures are
